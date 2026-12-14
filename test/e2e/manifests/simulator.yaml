@@ -1,0 +1,126 @@
+# llm-katan simulator in echo mode with TLS frontend.
+# Deployed by entrypoint.sh when E2E_SIMULATOR_ENDPOINT is not already set
+# (Konflux/OpenShift path). The Kind CI path uses a Docker container instead.
+#
+# Architecture:
+#   llm-katan (HTTP :8000) <-- tls-proxy (HTTPS :8443) <-- Istio/clients
+#
+# TLS is required because the ExternalProvider controller rejects plaintext
+# transport with any auth type (CWE-319). Certificates are created by
+# entrypoint.sh and stored in the simulator-tls Secret before this manifest
+# is applied.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llm-katan-simulator
+  labels:
+    app: llm-katan-simulator
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: llm-katan-simulator
+  template:
+    metadata:
+      labels:
+        app: llm-katan-simulator
+    spec:
+      securityContext:
+        runAsNonRoot: true
+      volumes:
+      - name: tls-certs
+        secret:
+          secretName: simulator-tls
+      containers:
+      - name: llm-katan
+        image: registry.access.redhat.com/ubi10/python-314-minimal:latest
+        command: ["bash", "-c"]
+        args:
+        - pip install -q llm-katan && llm-katan --model my-test-model --backend echo --providers openai,anthropic,vertexai,bedrock,azure_openai
+        ports:
+        - containerPort: 8000
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: 100m
+            memory: 128Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 60
+          periodSeconds: 5
+      - name: tls-proxy
+        image: registry.access.redhat.com/ubi10/python-314-minimal:latest
+        command: ["python3", "-c"]
+        args:
+        - |
+          import http.client, ssl, sys
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          class ProxyHandler(BaseHTTPRequestHandler):
+              protocol_version = "HTTP/1.1"
+              def _proxy(self, method):
+                  length = int(self.headers.get("content-length", 0))
+                  body = self.rfile.read(length) if length else None
+                  try:
+                      conn = http.client.HTTPConnection("localhost", 8000, timeout=30)
+                      headers = {k: v for k, v in self.headers.items() if k.lower() != "host"}
+                      conn.request(method, self.path, body=body, headers=headers)
+                      resp = conn.getresponse()
+                      data = resp.read()
+                      self.send_response(resp.status)
+                      for k, v in resp.getheaders():
+                          if k.lower() not in ("transfer-encoding",):
+                              self.send_header(k, v)
+                      self.end_headers()
+                      self.wfile.write(data)
+                      conn.close()
+                  except Exception as exc:
+                      out = b'{"error": "backend not ready"}'
+                      self.send_response(502)
+                      self.send_header("content-type", "application/json")
+                      self.send_header("content-length", str(len(out)))
+                      self.end_headers()
+                      self.wfile.write(out)
+              def do_GET(self): self._proxy("GET")
+              def do_POST(self): self._proxy("POST")
+              def log_message(self, fmt, *args): pass
+          server = ThreadingHTTPServer(("", 8443), ProxyHandler)
+          ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+          ctx.load_cert_chain("/certs/server.crt", "/certs/server.key")
+          server.socket = ctx.wrap_socket(server.socket, server_side=True)
+          print("TLS proxy listening on :8443 -> localhost:8000", flush=True)
+          server.serve_forever()
+        ports:
+        - containerPort: 8443
+        volumeMounts:
+        - name: tls-certs
+          mountPath: /certs
+          readOnly: true
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
+          limits:
+            cpu: 50m
+            memory: 64Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: llm-katan-simulator
+  labels:
+    app: llm-katan-simulator
+spec:
+  selector:
+    app: llm-katan-simulator
+  ports:
+  - port: 8443
+    targetPort: 8443
+    protocol: TCP

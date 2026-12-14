@@ -92,6 +92,8 @@ kind: ExternalProvider
 metadata:
   name: %s
   namespace: %s
+  annotations:
+    inference.opendatahub.io/port: "8443"
 spec:
   provider: %s
   endpoint: %s

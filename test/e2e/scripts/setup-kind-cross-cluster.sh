@@ -39,7 +39,7 @@ source "$SCRIPT_DIR/setup-kind.sh"
 CLUSTER_A="${E2E_CC_CLUSTER_A:-ipp-e2e-a}"
 CLUSTER_B="${E2E_CC_CLUSTER_B:-ipp-e2e-b}"
 ECHO_CONTAINER="ipp-e2e-echo"
-ECHO_IMAGE="registry.access.redhat.com/ubi9/python-311:latest"
+ECHO_IMAGE="registry.access.redhat.com/ubi10/python-314-minimal:latest"
 ECHO_PORT=8443
 TLS_SECRET="e2e-gateway-tls"
 CA_CONFIGMAP="e2e-ca-bundle"

@@ -9,7 +9,6 @@
 # Environment variables:
 #   KIND_CLUSTER_NAME    - Kind cluster name (default: ipp-e2e)
 #   ISTIO_VERSION        - Istio version (default: 1.29.2)
-#   E2E_SIMULATOR_ENDPOINT - Simulator IP (default: 3.147.232.199)
 #   GATEWAY_TLS_SECRET   - If set, add an HTTPS listener (port 443) using this TLS Secret
 #   GATEWAY_PARAMS_CONFIGMAP - If set, reference this ConfigMap via spec.infrastructure.parametersRef
 #   CLUSTER_NAME         - If set, passed to the IPP pod env (routing loop detection)
@@ -24,10 +23,15 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 
 KIND_CLUSTER_NAME="${KIND_CLUSTER_NAME:-ipp-e2e}"
 ISTIO_VERSION="${ISTIO_VERSION:-1.29.2}"
-SIMULATOR_ENDPOINT="${E2E_SIMULATOR_ENDPOINT:-3.147.232.199}"
 GATEWAY_NAMESPACE="${GATEWAY_NAMESPACE:-default}"
 GATEWAY_NAME="${GATEWAY_NAME:-e2e-gateway}"
 IPP_IMAGE_TAG="quay.io/opendatahub/odh-ai-gateway-payload-processing:latest"
+SIMULATOR_CONTAINER="${SIMULATOR_CONTAINER:-ipp-e2e-simulator}"
+SIMULATOR_IMAGE="registry.access.redhat.com/ubi10/python-314-minimal:latest"
+SIMULATOR_PORT=8443
+SIMULATOR_CERT_DIR="$PROJECT_ROOT/bin/simulator-certs"
+SIMULATOR_CA_CONFIGMAP="e2e-simulator-ca"
+SIMULATOR_GATEWAY_PARAMS="e2e-simulator-gw-params"
 
 # ─── Install tools ───────────────────────────────────────────────────────────
 
@@ -212,28 +216,127 @@ create_test_namespace() {
     echo "Namespace '$ns' ready"
 }
 
+# ─── TLS certificates ───────────────────────────────────────────────────────
+
+generate_simulator_certs() {
+    if [[ -f "$SIMULATOR_CERT_DIR/server.crt" ]]; then
+        echo "Simulator certificates already present in $SIMULATOR_CERT_DIR"
+        return
+    fi
+    echo "Generating throwaway CA and server certificate for simulator..."
+    mkdir -p "$SIMULATOR_CERT_DIR"
+    openssl req -x509 -newkey rsa:2048 -nodes -days 7 -subj "/CN=ipp-e2e-ca" \
+        -keyout "$SIMULATOR_CERT_DIR/ca.key" -out "$SIMULATOR_CERT_DIR/ca.crt" 2>/dev/null
+    openssl req -newkey rsa:2048 -nodes -subj "/CN=ipp-e2e-simulator" \
+        -addext "subjectAltName=DNS:*.sslip.io" \
+        -keyout "$SIMULATOR_CERT_DIR/server.key" -out "$SIMULATOR_CERT_DIR/server.csr" 2>/dev/null
+    openssl x509 -req -days 7 -in "$SIMULATOR_CERT_DIR/server.csr" \
+        -CA "$SIMULATOR_CERT_DIR/ca.crt" -CAkey "$SIMULATOR_CERT_DIR/ca.key" -CAcreateserial \
+        -copy_extensions copy -out "$SIMULATOR_CERT_DIR/server.crt" 2>/dev/null
+    chmod 644 "$SIMULATOR_CERT_DIR"/*
+}
+
+install_simulator_trust() {
+    echo "Installing simulator CA trust material..."
+    kubectl create configmap "$SIMULATOR_CA_CONFIGMAP" -n "$GATEWAY_NAMESPACE" \
+        --from-file=ca-certificates.crt="$SIMULATOR_CERT_DIR/ca.crt" \
+        --dry-run=client -o yaml | kubectl apply -f -
+    kubectl apply -f - <<EOF
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ${SIMULATOR_GATEWAY_PARAMS}
+  namespace: ${GATEWAY_NAMESPACE}
+data:
+  deployment: |
+    spec:
+      template:
+        spec:
+          volumes:
+          - name: e2e-simulator-ca
+            configMap:
+              name: ${SIMULATOR_CA_CONFIGMAP}
+          containers:
+          - name: istio-proxy
+            volumeMounts:
+            - name: e2e-simulator-ca
+              mountPath: /etc/ssl/certs/ca-certificates.crt
+              subPath: ca-certificates.crt
+EOF
+    echo "Simulator CA trust installed"
+}
+
+# ─── Simulator ───────────────────────────────────────────────────────────────
+
+start_simulator() {
+    echo "Starting llm-katan simulator container '${SIMULATOR_CONTAINER}' with TLS..."
+    docker rm -f "$SIMULATOR_CONTAINER" &>/dev/null || true
+    docker run -d --name "$SIMULATOR_CONTAINER" --network kind \
+        -v "$SIMULATOR_CERT_DIR:/certs:ro,z" \
+        -v "$SCRIPT_DIR/tls-proxy.py:/proxy/tls-proxy.py:ro,z" \
+        "$SIMULATOR_IMAGE" \
+        bash -c "pip install -q llm-katan && llm-katan --model my-test-model --backend echo --providers openai,anthropic,vertexai,bedrock,azure_openai & python3 /proxy/tls-proxy.py" >/dev/null
+    echo "Waiting for simulator to become ready on HTTPS port ${SIMULATOR_PORT}..."
+    local ready=false
+    for _ in $(seq 1 90); do
+        if docker exec "$SIMULATOR_CONTAINER" \
+            python3 -c "import ssl,urllib.request; urllib.request.urlopen('https://localhost:${SIMULATOR_PORT}/health',context=ssl._create_unverified_context(),timeout=5)" \
+            &>/dev/null; then
+            ready=true
+            break
+        fi
+        sleep 2
+    done
+    if [[ "$ready" != "true" ]]; then
+        echo "ERROR: llm-katan simulator failed to become ready after 180s"
+        echo "=== Container logs ==="
+        docker logs "$SIMULATOR_CONTAINER" 2>&1 || true
+        exit 1
+    fi
+    SIMULATOR_ENDPOINT="$(docker inspect -f '{{.NetworkSettings.Networks.kind.IPAddress}}' "$SIMULATOR_CONTAINER")"
+    export E2E_SIMULATOR_ENDPOINT="$SIMULATOR_ENDPOINT"
+    # Persist for subsequent `make test-e2e` invocations.
+    mkdir -p "$PROJECT_ROOT/bin"
+    echo "E2E_SIMULATOR_ENDPOINT=${SIMULATOR_ENDPOINT}" > "$PROJECT_ROOT/bin/e2e.env"
+    # Also write to $GITHUB_ENV when running in GitHub Actions.
+    if [[ -n "${GITHUB_ENV:-}" ]]; then
+        echo "E2E_SIMULATOR_ENDPOINT=${SIMULATOR_ENDPOINT}" >> "$GITHUB_ENV"
+    fi
+    echo "llm-katan simulator at ${SIMULATOR_ENDPOINT}:${SIMULATOR_PORT}"
+}
+
+cleanup_simulator() {
+    echo "Removing llm-katan simulator container..."
+    docker rm -f "$SIMULATOR_CONTAINER" &>/dev/null || true
+    rm -f "$PROJECT_ROOT/bin/e2e.env"
+    rm -rf "$SIMULATOR_CERT_DIR"
+}
+
 # ─── Main ────────────────────────────────────────────────────────────────────
 
 main() {
     echo "=== IPP E2E Test Environment Setup ==="
     echo "  Cluster:   ${KIND_CLUSTER_NAME}"
     echo "  Istio:     ${ISTIO_VERSION}"
-    echo "  Simulator: ${SIMULATOR_ENDPOINT}"
     echo ""
 
     install_kind
     install_istioctl
+    generate_simulator_certs
     create_kind_cluster
+    start_simulator
     install_gateway_api_crds
     install_istio
     install_external_model_crd
-    create_gateway
+    install_simulator_trust
+    GATEWAY_PARAMS_CONFIGMAP="$SIMULATOR_GATEWAY_PARAMS" create_gateway
     create_test_namespace "e2e-models"
     deploy_ipp
 
     echo ""
     echo "=== Setup Complete ==="
-    echo "  Gateway: ${GATEWAY_NAME} in ${GATEWAY_NAMESPACE}"
+    echo "  Gateway:   ${GATEWAY_NAME} in ${GATEWAY_NAMESPACE}"
+    echo "  Simulator: ${SIMULATOR_ENDPOINT}:${SIMULATOR_PORT} (llm-katan echo, TLS)"
     echo "  IPP: payload-processing deployed"
     echo "  Run: make test-e2e"
 }
